@@ -7,15 +7,17 @@ import {
 import { readCache, writeCache } from './cadastre/store';
 import { etape } from './cadastre/etape';
 import { communeAt } from './cadastre/insee';
+import { createRecents, type BatimentRecent, type Recents } from './cadastre/recents';
 import { overlapsExisting } from './conflation/overlap';
 import { snapToExistingNodes, planInsertions, DEFAULT_SNAP_TOLERANCE_M } from './conflation/snap';
 import { dilatedExtent } from './geometry/edges';
+import { pointInRing } from './geometry/union';
 import { buildingTags, poolTags, surfaceTags, changesetComment, changesetSource } from './tagging/tags';
 import { createOverlay, type Overlay } from './ui/overlay';
 import { createLoadingBanner, type LoadingBanner } from './ui/loading';
 import { refusalMessage } from './ui/messages';
 import type { IdBridge, HoleSpec } from './bridge/types';
-import type { LonLat } from './geometry/types';
+import type { LonLat, Ring } from './geometry/types';
 
 export interface ModeDeps {
   /** `suivi` reçoit l'avancement du téléchargement, affiché dans le bandeau. */
@@ -32,7 +34,18 @@ export interface ModeDeps {
   communeCodeAt(pt: LonLat): Promise<string | null>;
   communeName(pt: LonLat): Promise<string>;
   notify(message: string): void;
+  /**
+   * Bâtiments ajoutés au cadastre depuis l'export Etalab, lus au point sur le serveur de
+   * la DGFiP : le repli quand le jeu de données n'a rien sous le curseur.
+   */
+  recents: Recents;
 }
+
+/** Ce qu'il faut d'un objet composé pour le créer : son contour, ses cours, sa nature. */
+type Forme = { ring: Ring; holes: Ring[]; nature: 'batiment' | 'piscine' | 'surface' };
+
+/** Immobilité du curseur avant d'interroger la DGFiP : une requête par arrêt, pas par mouvement. */
+const DELAI_RECENTS_MS = 250;
 
 export interface CadastreMode {
   enable(): void;
@@ -146,6 +159,7 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
   const communeName = deps.communeName ?? (async (pt: LonLat) =>
     (await communeAt(pt[1], pt[0]))?.nom ?? '');
   const notify = deps.notify ?? ((m: string) => console.warn('[sb-osm]', m));
+  const recents = deps.recents ?? createRecents();
 
   let enabled = false;
   let overlay: Overlay | null = null;
@@ -174,6 +188,17 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
    */
   let attente: { pt: LonLat; depuis: number } | null = null;
   let banniere: LoadingBanner | null = null;
+  /** Interrogation de la DGFiP programmée ou en vol pour le survol, annulée au mouvement suivant. */
+  let rechercheRecente: { minuteur: ReturnType<typeof setTimeout>; ctrl: AbortController } | null = null;
+  /** Dernier point survolé : une réponse tardive ne s'affiche que s'il est dans son contour. */
+  let dernierSurvol: LonLat | null = null;
+
+  const annulerRechercheRecente = (): void => {
+    if (!rechercheRecente) return;
+    clearTimeout(rechercheRecente.minuteur);
+    rechercheRecente.ctrl.abort();
+    rechercheRecente = null;
+  };
 
   /**
    * Notifie une panne, sauf si c'est exactement la même que la précédente.
@@ -371,10 +396,38 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
    * l'empreinte (cours exclues). Partagé par le survol et le clic pour qu'ils ne
    * divergent jamais — le survol comparait auparavant à tous les objets.
    */
-  const doublonDe = (r: Extract<Composition, { ok: true }>, extent: [LonLat, LonLat]) => {
+  const doublonDe = (r: Forme, extent: [LonLat, LonLat]) => {
     const existants = bridge.buildingsNear(extent)
       .filter(b => (b.kind ?? 'batiment') === r.nature);
     return overlapsExisting(r.ring, existants, undefined, r.holes);
+  };
+
+  /** Aperçu d'une forme, en refus si un objet OSM de même nature la couvre déjà. */
+  const montrer = (r: Forme): void => {
+    overlay?.show(r.ring, doublonDe(r, bridge.mapExtent()) ? 'refus' : 'ok', r.holes);
+  };
+
+  const formeRecente = (b: BatimentRecent): Forme => ({ ring: b.ring, holes: b.holes, nature: 'batiment' });
+
+  /**
+   * Survol hors de tout bâtiment Etalab : un bâtiment récent déjà obtenu s'affiche tout de
+   * suite ; sinon la DGFiP est interrogée après DELAI_RECENTS_MS d'immobilité. La réponse
+   * ne s'affiche que si le mode est encore armé et que le dernier point survolé est dans
+   * son contour — un survol suivant, hoverEnd et disable annulent la requête.
+   */
+  const survolerRecent = (insee: string, pt: LonLat): void => {
+    const connu = recents.enMemoire(insee, pt);
+    if (connu) { montrer(formeRecente(connu)); return; }
+    overlay?.hide();
+    const ctrl = new AbortController();
+    const minuteur = setTimeout(() => {
+      void recents.chercher(insee, pt, ctrl.signal).then(b => {
+        if (ctrl.signal.aborted || !enabled || !overlay || !b || !dernierSurvol) return;
+        if (!pointInRing(dernierSurvol, b.ring)) return;
+        montrer(formeRecente(b));
+      });
+    }, DELAI_RECENTS_MS);
+    rechercheRecente = { minuteur, ctrl };
   };
 
   /** Le bandeau suit l'état : chargement en vol (mode armé) ou clic en attente. */
@@ -430,9 +483,46 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
     if (!r.ok) {
       // 'aucun-batiment' n'est pas notifié : cliquer en dehors de tout bâtiment
       // cadastre est le cas le plus fréquent d'un clic hors cible, pas une erreur.
-      if (r.reason !== 'aucun-batiment') notify(refusalMessage(r.reason));
+      // C'est aussi le cas d'un bâtiment trop récent pour l'export : on le cherche à la DGFiP.
+      if (r.reason === 'aucun-batiment') await creerRecent(ds.insee, pt, exigerDansLaVue);
+      else notify(refusalMessage(r.reason));
       return;
     }
+    // Capturé AVANT la création : un rechargement de commune peut remplacer `dataset`
+    // pendant l'attente du nom de commune, et l'attribution doit rester celle du jeu
+    // de données qui a réellement produit cette géométrie.
+    const millesime = ds.millesime;
+    const tags = r.nature === 'piscine' ? poolTags(millesime)
+      : r.nature === 'surface' ? surfaceTags(millesime)
+      : buildingTags({ isolatedLight: r.isolatedLight, millesime });
+    await creerContour(r, tags, millesime, pt, exigerDansLaVue);
+  };
+
+  /**
+   * Bâtiment récent sous `pt` : celui déjà obtenu, sinon demandé à la DGFiP. Sans aperçu
+   * préalable, la réponse arrive après un délai réseau : la vue doit encore contenir le
+   * point et tout le contour (même garde que le rejeu d'un clic différé).
+   */
+  const creerRecent = async (insee: string, pt: LonLat, exigerDansLaVue: boolean): Promise<void> => {
+    let b = recents.enMemoire(insee, pt);
+    let exiger = exigerDansLaVue;
+    if (!b) {
+      b = await recents.chercher(insee, pt);
+      if (!b || !dansLaVue(pt)) return;
+      exiger = true;
+    }
+    // L'attribution porte l'année du bâtiment à la DGFiP, pas le millésime de l'export.
+    await creerContour({ ring: b.ring, holes: b.holes, nature: 'batiment' },
+      buildingTags({ isolatedLight: false, millesime: b.annee }), b.annee, pt, exiger);
+  };
+
+  /**
+   * Crée `r` : contrôle de vue et de doublon, recalage, insertion dans les murs voisins,
+   * puis préremplissage du changeset. Commun aux bâtiments Etalab et aux bâtiments récents.
+   */
+  const creerContour = async (
+    r: Forme, tags: Record<string, string>, millesime: string, pt: LonLat, exigerDansLaVue: boolean,
+  ): Promise<void> => {
     if (exigerDansLaVue) {
       // Rejeu d'un clic différé : la vue a pu changer depuis. Un anneau qui déborde de la
       // vue courante ne serait qu'en partie visible de buildingsNear / nodesIn : le
@@ -467,14 +557,6 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
         DEFAULT_SNAP_TOLERANCE_M);
       return { ring: s.ring, reused: s.reused };
     });
-    // Capturé AVANT la création : un rechargement de commune peut remplacer `dataset`
-    // pendant l'attente du nom de commune, et l'attribution doit rester celle du jeu
-    // de données qui a réellement produit cette géométrie.
-    const millesime = ds.millesime;
-    const tags = r.nature === 'piscine' ? poolTags(millesime)
-      : r.nature === 'surface' ? surfaceTags(millesime)
-      : buildingTags({ isolatedLight: r.isolatedLight, millesime });
-
     // Un sommet qui n'a trouvé aucun nœud à réutiliser mais qui tombe sur le MUR
     // d'un bâtiment OSM existant y est inséré : les deux bâtiments partagent alors
     // réellement leur paroi, au lieu de deux murs superposés sans nœud commun.
@@ -528,6 +610,7 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
     disable() {
       enabled = false;
       lastFailureReason = null;
+      annulerRechercheRecente();
       // Un rechargement peut être en vol : sa cible ne doit pas survivre à l'extinction
       // du mode, sinon la première résolution de commune après réactivation la
       // comparerait à un chargement qui n'a plus cours.
@@ -555,17 +638,23 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
       // d'identité dans startLoad) : pas besoin d'un second drapeau qui pourrait
       // diverger de lui — c'était le bug de l'ancien booléen `reloading` (revue,
       // deuxième passe).
+      dernierSurvol = pt;
+      annulerRechercheRecente();
       if (loading !== null) { overlay.hide(); return; }
       const r = compose(pt);
+      if (r && !r.ok && r.reason === 'aucun-batiment' && dataset) {
+        survolerRecent(dataset.insee, pt);
+        return;
+      }
       // r === null (dataset pas encore chargé) et r.ok === false (refus de composition,
       // qui ne porte jamais de ring) empruntent le même chemin : rien à montrer de
       // vrai, donc on efface plutôt que de laisser un contour périmé à l'écran.
       if (!r || !r.ok) { overlay.hide(); return; }
-      const conflit = doublonDe(r, bridge.mapExtent());
-      overlay.show(r.ring, conflit ? 'refus' : 'ok', r.holes);
+      montrer(r);
     },
 
     hoverEnd() {
+      annulerRechercheRecente();
       if (!enabled || !overlay) return;
       overlay.hide();
     },

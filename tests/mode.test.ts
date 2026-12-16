@@ -6,7 +6,8 @@ import { buildDataset, type Dataset } from '../src/cadastre/dataset';
 import { composeAt } from '../src/compose';
 import { segmentLength } from '../src/geometry/edges';
 import { DEFAULT_SNAP_TOLERANCE_M, type ExistingNode } from '../src/conflation/snap';
-import type { LonLat } from '../src/geometry/types';
+import type { LonLat, Ring } from '../src/geometry/types';
+import type { BatimentRecent, Recents } from '../src/cadastre/recents';
 
 const feature = (type: string, ring: number[][]) => ({
   type: 'Feature',
@@ -47,6 +48,9 @@ describe('mode cadastre', () => {
   let created: { ring: unknown; tags: Record<string, string>; holes?: unknown }[];
 
   beforeEach(() => {
+    // Les tests qui n'injectent pas `recents` ne doivent jamais atteindre la DGFiP : un
+    // clic hors bâtiment interroge les bâtiments récents. Réponse vide = aucun bâtiment.
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, text: async () => '' })));
     container = document.createElement('div');
     document.body.appendChild(container);
     created = [];
@@ -1155,6 +1159,190 @@ describe('mode cadastre', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // Bâtiments ajoutés au cadastre depuis le dernier export Etalab : absents du jeu de
+  // données, lus au point visé sur le serveur de la DGFiP (src/cadastre/recents.ts).
+  describe('bâtiments récents de la DGFiP', () => {
+    const RECENT: BatimentRecent = { id: 'r1', ring: carre(0.5, 0.5) as Ring, holes: [], annee: '2026' };
+    const DEDANS: LonLat = [0.5005, 0.5005];
+    const aperçu = () => container.querySelector('path')?.getAttribute('d') ?? '';
+
+    /** Recents factice : `chercher` rend une promesse que le test résout à la main. */
+    const faussesRecentes = () => {
+      const enAttente: { insee: string; pt: LonLat; signal?: AbortSignal; d: ReturnType<typeof deferred<BatimentRecent | null>> }[] = [];
+      let memoire: BatimentRecent | null = null;
+      const recents: Recents = {
+        enMemoire: vi.fn((_insee: string, pt: LonLat) =>
+          (memoire && pt[0] >= 0.5 && pt[0] <= 0.501 && pt[1] >= 0.5 && pt[1] <= 0.501 ? memoire : null)),
+        chercher: vi.fn((insee: string, pt: LonLat, signal?: AbortSignal) => {
+          const d = deferred<BatimentRecent | null>();
+          enAttente.push({ insee, pt, signal, d });
+          return d.promise;
+        }),
+      };
+      return { recents, enAttente, memoriser: (b: BatimentRecent) => { memoire = b; } };
+    };
+
+    const modeAvec = (recents: Recents, notify = vi.fn()) => createMode(bridge, {
+      loadDataset: async () => buildDataset('49007', '2025', [feature('01', carre(0, 0))]),
+      communeName: async () => 'Angers',
+      notify,
+      recents,
+    });
+
+    beforeEach(() => { bridge.mapExtent = () => [[0, 0], [1, 1]]; });
+
+    it('interroge la DGFiP après 250 ms d’immobilité hors bâtiment Etalab, puis montre l’aperçu', async () => {
+      vi.useFakeTimers();
+      try {
+        const f = faussesRecentes();
+        const mode = modeAvec(f.recents);
+        mode.enable();
+        await mode.whenReady();
+        mode.hoverAt(DEDANS);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(f.recents.chercher).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(60);
+        expect(f.recents.chercher).toHaveBeenCalledTimes(1);
+        expect(f.enAttente[0]!.insee).toBe('49007');
+        f.enAttente[0]!.d.resolve(RECENT);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(aperçu()).not.toBe('');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('n’interroge pas la DGFiP sur un bâtiment Etalab', async () => {
+      vi.useFakeTimers();
+      try {
+        const f = faussesRecentes();
+        const mode = modeAvec(f.recents);
+        mode.enable();
+        await mode.whenReady();
+        mode.hoverAt([0.0005, 0.0005]);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(f.recents.chercher).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('le curseur qui repart annule la requête : la réponse tardive n’affiche rien', async () => {
+      vi.useFakeTimers();
+      try {
+        const f = faussesRecentes();
+        const mode = modeAvec(f.recents);
+        mode.enable();
+        await mode.whenReady();
+        mode.hoverAt(DEDANS);
+        await vi.advanceTimersByTimeAsync(260);
+        mode.hoverAt([0.9, 0.9]);
+        expect(f.enAttente[0]!.signal!.aborted).toBe(true);
+        f.enAttente[0]!.d.resolve(RECENT);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(aperçu()).toBe('');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('Ctrl relâché avant la réponse : rien d’affiché', async () => {
+      vi.useFakeTimers();
+      try {
+        const f = faussesRecentes();
+        const mode = modeAvec(f.recents);
+        mode.enable();
+        await mode.whenReady();
+        mode.hoverAt(DEDANS);
+        await vi.advanceTimersByTimeAsync(260);
+        mode.disable();
+        f.enAttente[0]!.d.resolve(RECENT);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(container.querySelector('path')).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('un bâtiment déjà obtenu s’affiche aussitôt, sans requête', async () => {
+      const f = faussesRecentes();
+      f.memoriser(RECENT);
+      const mode = modeAvec(f.recents);
+      mode.enable();
+      await mode.whenReady();
+      mode.hoverAt(DEDANS);
+      expect(aperçu()).not.toBe('');
+      expect(f.recents.chercher).not.toHaveBeenCalled();
+    });
+
+    it('le clic crée le bâtiment récent, attribué à son année et non au millésime Etalab', async () => {
+      const f = faussesRecentes();
+      f.memoriser(RECENT);
+      const mode = modeAvec(f.recents);
+      mode.enable();
+      await mode.whenReady();
+      await mode.clickAt(DEDANS);
+      expect(created).toHaveLength(1);
+      expect(created[0]!.ring).toEqual(RECENT.ring);
+      expect(created[0]!.tags.building).toBe('yes');
+      expect(created[0]!.tags.source).toMatch(/Mise à jour : 2026$/);
+    });
+
+    it('un clic sans aperçu interroge puis crée, si le point est encore dans la vue', async () => {
+      const f = faussesRecentes();
+      const mode = modeAvec(f.recents);
+      mode.enable();
+      await mode.whenReady();
+      const clic = mode.clickAt(DEDANS);
+      await vi.waitFor(() => expect(f.recents.chercher).toHaveBeenCalledTimes(1));
+      f.enAttente[0]!.d.resolve(RECENT);
+      await clic;
+      expect(created).toHaveLength(1);
+    });
+
+    it('un clic sans aperçu ne crée rien si la vue a quitté le point entre-temps', async () => {
+      const f = faussesRecentes();
+      const mode = modeAvec(f.recents);
+      mode.enable();
+      await mode.whenReady();
+      const clic = mode.clickAt(DEDANS);
+      await vi.waitFor(() => expect(f.recents.chercher).toHaveBeenCalledTimes(1));
+      bridge.mapExtent = () => [[0.8, 0.8], [0.9, 0.9]];
+      f.enAttente[0]!.d.resolve(RECENT);
+      await clic;
+      expect(created).toHaveLength(0);
+    });
+
+    it('un bâtiment OSM qui couvre déjà le récent : aperçu en refus, clic refusé', async () => {
+      bridge.buildingsNear = () => [{ id: 'w9', ring: carre(0.5, 0.5) as any }];
+      const f = faussesRecentes();
+      f.memoriser(RECENT);
+      const notify = vi.fn();
+      const mode = modeAvec(f.recents, notify);
+      mode.enable();
+      await mode.whenReady();
+      mode.hoverAt(DEDANS);
+      expect(container.querySelector('path')!.getAttribute('class') ?? '').toMatch(/refus/);
+      await mode.clickAt(DEDANS);
+      expect(created).toHaveLength(0);
+      expect(notify).toHaveBeenCalledWith(expect.stringMatching(/couvre déjà/i));
+    });
+
+    it('aucun bâtiment récent au point : ni message, ni création', async () => {
+      const f = faussesRecentes();
+      const notify = vi.fn();
+      const mode = modeAvec(f.recents, notify);
+      mode.enable();
+      await mode.whenReady();
+      const clic = mode.clickAt(DEDANS);
+      await vi.waitFor(() => expect(f.recents.chercher).toHaveBeenCalledTimes(1));
+      f.enAttente[0]!.d.resolve(null);
+      await clic;
+      expect(created).toHaveLength(0);
+      expect(notify).not.toHaveBeenCalled();
+    });
   });
 });
 
