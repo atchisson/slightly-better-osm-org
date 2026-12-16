@@ -512,7 +512,12 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
       // mode, ne verrait aucun message, et n'aurait qu'un mode qui ne fait rien.
       lastFailureReason = null;
       overlay = createOverlay(bridge);
-      void ensureDataset(centreOf(bridge.mapExtent()));
+      // La carte a pu changer de commune pendant que le mode était désarmé (tâche
+      // MapRoulette suivante, panoramique Ctrl relâché) : l'abonnement au déplacement
+      // n'existait pas, rien n'a été vérifié. Sans cette vérification, le jeu de données
+      // resterait celui de la commune quittée, et plus rien n'apparaîtrait sous Ctrl.
+      if (dataset) void maybeReload();
+      else void ensureDataset(centreOf(bridge.mapExtent()));
       majBanniere();
       // Le rechargement au franchissement de frontière (spec §3.3) : voir
       // scheduleReload(). Désabonné dans disable(), comme le fait déjà createOverlay()

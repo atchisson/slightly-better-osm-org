@@ -435,7 +435,52 @@ describe('mode cadastre', () => {
     }
   });
 
+  // Tâche MapRoulette suivante transmise à l'onglet principal : iD saute vers une autre
+  // commune pendant que Ctrl est RELÂCHÉ, donc sans abonnement au déplacement. Rappuyer
+  // Ctrl doit vérifier la commune, sinon le jeu de données reste celui de la commune
+  // quittée et rien n'apparaît plus.
+  it('réarmé après un déplacement fait mode désarmé, recharge si la commune a changé', async () => {
+    const datasetA = buildDataset('49007', '2026', [feature('01', carre(0, 0))]);
+    const datasetB = buildDataset('49008', '2026', [feature('01', carre(0.5, 0.5))]);
+    const loadDataset = vi.fn(async (pt: LonLat): Promise<Dataset> =>
+      (pt[0] < 0.4 ? datasetA : datasetB));
+    let extent: [LonLat, LonLat] = [[0, 0], [0.01, 0.01]];
+    bridge.mapExtent = () => extent;
 
+    const mode = createMode(bridge, {
+      loadDataset,
+      communeCodeAt: async (pt: LonLat) => (pt[0] < 0.4 ? '49007' : '49008'),
+      communeName: async () => 'X',
+      notify: vi.fn(),
+    });
+    mode.enable();
+    await mode.whenReady(); // charge A
+    mode.disable();
+
+    extent = [[0.495, 0.495], [0.505, 0.505]]; // saut vers B, Ctrl relâché
+    mode.enable();
+    await vi.waitFor(() => expect(loadDataset).toHaveBeenCalledTimes(2));
+    await mode.whenReady();
+
+    expect(loadDataset).toHaveBeenLastCalledWith([0.5, 0.5], expect.any(Function));
+    mode.hoverAt([0.5, 0.5]);
+    expect(container.querySelector('path')!.getAttribute('d')).not.toBe('');
+  });
+
+  it('réarmé dans la même commune, ne recharge pas', async () => {
+    const loadDataset = vi.fn(async (): Promise<Dataset> =>
+      buildDataset('49007', '2026', [feature('01', carre(0, 0))]));
+    const communeCodeAt = vi.fn(async () => '49007');
+    const mode = createMode(bridge, { loadDataset, communeCodeAt, communeName: async () => 'X', notify: vi.fn() });
+    mode.enable();
+    await mode.whenReady();
+    mode.disable();
+    mode.enable();
+    await vi.waitFor(() => expect(communeCodeAt).toHaveBeenCalled());
+    await mode.whenReady();
+
+    expect(loadDataset).toHaveBeenCalledTimes(1);
+  });
 
   // --- Revue finale (mineur 3) : lastFailureReason n'était jamais réinitialisé ---
   //
