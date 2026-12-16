@@ -1448,6 +1448,46 @@ describe('surveillerIframeId — poser le piège depuis le cadre principal', () 
     }
   });
 
+  // Le rechargement de l'iframe (bridge/relance.ts) ne sert que si quelqu'un piège le
+  // NOUVEAU document : le script de l'iframe, lui, arrive à nouveau trop tard.
+  it('piège à nouveau l’iframe rechargée, sans reprendre l’ancien document pour le nouveau', async () => {
+    vi.useFakeTimers();
+    try {
+      const ancienne = new EventTarget();
+      const nouvelle = new EventTarget();
+      const iframe = { contentDocument: { readyState: 'complete', location: { pathname: '/id' }, defaultView: ancienne } as DocFactice };
+      const capturer = vi.fn(() => new Promise<unknown>(() => {}));
+      const signaler = vi.fn();
+      const resultat = surveillerIframeId(cadre(iframe), capturer, 1000, { signaler });
+      await expect(resultat).resolves.toBe('trop-tard');
+
+      ancienne.dispatchEvent(new Event('pagehide'));
+      await vi.advanceTimersByTimeAsync(20); // l'ancien document est encore là pendant le déchargement
+      expect(signaler).not.toHaveBeenCalled();
+
+      iframe.contentDocument = { readyState: 'loading', location: { pathname: '/id' }, defaultView: nouvelle };
+      await vi.advanceTimersByTimeAsync(20);
+      expect(capturer).toHaveBeenCalledWith(nouvelle);
+      expect(signaler).toHaveBeenCalledWith('piege');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('dépose avec le dépôt fourni (monde isolé)', async () => {
+    vi.useFakeTimers();
+    try {
+      const vue = {};
+      const iframe = { contentDocument: { readyState: 'loading', location: { pathname: '/id' }, defaultView: vue } as DocFactice };
+      const deposer = vi.fn();
+      await surveillerIframeId(cadre(iframe), () => Promise.resolve('ctx'), 1000, { deposer });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deposer).toHaveBeenCalledWith(vue, 'ctx');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('dépose dans l’iframe le contexte capturé', async () => {
     vi.useFakeTimers();
     try {

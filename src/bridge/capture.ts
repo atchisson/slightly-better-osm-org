@@ -458,34 +458,65 @@ export const SURVEILLANCE_IFRAME_MS = 30_000;
  * iframe. Entre cette création et le DOMContentLoaded, iD.js (plusieurs Mo) doit être
  * chargé puis exécuté ; l'iframe partage le fil du parent, qui reprend la main entre ces
  * étapes. Ne lève jamais.
+ *
+ * La surveillance ne s'arrête pas au premier document : quand celui de l'iframe se
+ * décharge (`pagehide`, rechargement par bridge/relance.ts), elle reprend et piège le
+ * suivant. Sans ça, recharger l'iframe ne servait à rien : son script, injecté trop tard
+ * une première fois, l'est à nouveau (iD.js est alors en cache), et plus personne ne
+ * posait le piège. Constaté sur une machine qui charge iD plus vite. Le premier résultat
+ * est rendu par la promesse, les suivants par `options.signaler`.
+ *
+ * `options.deposer` remplace le dépôt dans la fenêtre (monde de la page) : dans le monde
+ * isolé, le dépôt passe par la page (bridge/monde-isole.ts).
  */
-export function surveillerIframeId(
+export function surveillerIframeId<T>(
   doc: Document,
-  capturer: (win: Window) => Promise<unknown>,
+  capturer: (win: Window) => Promise<T>,
   delaiMs: number = SURVEILLANCE_IFRAME_MS,
+  options: {
+    deposer?: (win: Window, ctx: T) => void;
+    signaler?: (resultat: 'piege' | 'trop-tard' | 'absente') => void;
+  } = {},
 ): Promise<'piege' | 'trop-tard' | 'absente'> {
+  const deposer = options.deposer ?? deposerContexte;
   return new Promise(resolve => {
-    const fin = Date.now() + delaiMs;
-    const sonder = (): void => {
-      let cadre: Document | null = null;
-      try {
-        cadre = (doc.getElementById('id-embed') as HTMLIFrameElement | null)?.contentDocument ?? null;
-      } catch {
-        cadre = null; // iframe d'une autre origine : rien à piéger ici
-      }
-      let estEditeur = false;
-      try { estEditeur = !!cadre && /^\/id\b/.test(cadre.location.pathname); } catch { /* illisible */ }
-      if (cadre && estEditeur) {
-        if (cadre.readyState !== 'loading') { resolve('trop-tard'); return; }
-        const win = cadre.defaultView as Window;
-        void capturer(win).then(ctx => deposerContexte(win, ctx));
-        resolve('piege');
-        return;
-      }
-      if (Date.now() >= fin) { resolve('absente'); return; }
-      setTimeout(sonder, SONDE_IFRAME_MS);
+    let premier = true;
+    const rendre = (r: 'piege' | 'trop-tard' | 'absente'): void => {
+      if (premier) { premier = false; resolve(r); } else options.signaler?.(r);
     };
-    sonder();
+
+    const surveiller = (ancien: Document | null): void => {
+      const fin = Date.now() + delaiMs;
+      const sonder = (): void => {
+        let cadre: Document | null = null;
+        try {
+          cadre = (doc.getElementById('id-embed') as HTMLIFrameElement | null)?.contentDocument ?? null;
+        } catch {
+          cadre = null; // iframe d'une autre origine : rien à piéger ici
+        }
+        let estEditeur = false;
+        try { estEditeur = !!cadre && cadre !== ancien && /^\/id\b/.test(cadre.location.pathname); } catch { /* illisible */ }
+        if (cadre && estEditeur) {
+          const win = cadre.defaultView as Window;
+          if (cadre.readyState !== 'loading') {
+            rendre('trop-tard');
+          } else {
+            void capturer(win).then(ctx => deposer(win, ctx));
+            rendre('piege');
+          }
+          // Le document suivant (rechargement) sera piégé à son tour.
+          const vu = cadre;
+          try {
+            win.addEventListener('pagehide', () => surveiller(vu), { once: true });
+          } catch { /* pas d'écoute possible : ce document reste le dernier surveillé */ }
+          return;
+        }
+        if (Date.now() >= fin) { rendre('absente'); return; }
+        setTimeout(sonder, SONDE_IFRAME_MS);
+      };
+      sonder();
+    };
+    surveiller(null);
   });
 }
 

@@ -146,6 +146,58 @@ export function creerMembrane(o: OutilsPage): Membrane {
   return { sortir, versPage };
 }
 
+// --- Dépôt du contexte entre les mondes isolés des deux cadres --------------------
+//
+// Le cadre principal `/edit` est injecté à temps, l'iframe `/id` parfois trop tard
+// (systématiquement sur une machine qui charge iD vite). Comme dans le monde de la page
+// (capture.ts, surveillerIframeId), le cadre principal piège donc l'iframe et lui dépose
+// le contexte. Mais chaque cadre a SON monde isolé : une propriété posée sur la vue
+// filtrée de la fenêtre n'est visible que du monde qui l'a posée. Le dépôt passe donc par
+// la page elle-même : le contexte brut (objet de la page), sous une clé non énumérable,
+// que le script de l'iframe relit à travers sa propre membrane.
+
+/** Clé du dépôt sur la fenêtre de la page. Une chaîne : elle traverse les mondes sans ambiguïté. */
+const CLE_DEPOT_PAGE = '__sbOsmContexteiD';
+/** Événement émis sur la fenêtre de l'iframe au moment du dépôt (reçu par tous les mondes). */
+const EVENEMENT_DEPOT_PAGE = 'sb-osm:contexte-iD-page';
+
+/**
+ * Dépose `ctxPage` (un objet de la page, PAS un intermédiaire de la membrane : passer par
+ * `membrane.versPage`) sur la fenêtre de la page décrite par `o`, et prévient par un
+ * événement sur `win`, la même fenêtre vue du monde isolé. Ne lève jamais.
+ */
+export function deposerContexteIsole(o: OutilsPage, ctxPage: unknown, win: Window): void {
+  try {
+    const descripteur = new o.page.Object();
+    descripteur.value = ctxPage;
+    descripteur.configurable = true;
+    o.page.Object.defineProperty(o.page, CLE_DEPOT_PAGE, descripteur);
+    win.dispatchEvent(new (win as unknown as { Event: typeof Event }).Event(EVENEMENT_DEPOT_PAGE));
+  } catch {
+    /* dépôt impossible : le script de l'iframe rechargera ou signalera l'absence de contexte */
+  }
+}
+
+/** Vrai si un contexte a été déposé dans la page décrite par `o`. */
+export function contexteDejaDeposeIsole(o: OutilsPage): boolean {
+  try { return o.page.Object.prototype.hasOwnProperty.call(o.page, CLE_DEPOT_PAGE); } catch { return false; }
+}
+
+/** Contexte déposé dans la page, derrière la membrane `m` : tout de suite s'il y est, sinon à son dépôt. */
+export function contexteDeposeIsole(o: OutilsPage, m: Membrane, win: Window): Promise<unknown> {
+  return new Promise(resolve => {
+    const lire = (): void => {
+      try { resolve(m.sortir(o.page[CLE_DEPOT_PAGE])); } catch { /* illisible : le chien de garde tranchera */ }
+    };
+    if (contexteDejaDeposeIsole(o)) { lire(); return; }
+    try {
+      win.addEventListener(EVENEMENT_DEPOT_PAGE, lire, { once: true });
+    } catch {
+      /* pas d'écoute possible : ne résout jamais, le chien de garde tranchera */
+    }
+  });
+}
+
 /**
  * Pose, depuis le monde isolé, le piège sur `window.iD` de la PAGE, et résout avec le
  * contexte (derrière la membrane) dès que l'amorçage d'osm.org appelle `coreContext()`.

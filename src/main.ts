@@ -4,7 +4,10 @@ import {
   injecteApresAmorcage, surveillerIframeId, contexteDepose, contexteDejaDepose, etatPiege,
   mondeExecution, definirNamespaceID,
 } from './bridge/capture';
-import { outilsFirefox, creerMembrane, captureContextIsole } from './bridge/monde-isole';
+import {
+  outilsFirefox, creerMembrane, captureContextIsole,
+  deposerContexteIsole, contexteDejaDeposeIsole, contexteDeposeIsole,
+} from './bridge/monde-isole';
 import { relancerApresInjectionTardive, oublierRelances, RELANCES_MAX } from './bridge/relance';
 
 function stockageDeSession(): Storage | null {
@@ -72,17 +75,38 @@ if (outils && membrane) {
 // Cadre principal (`/edit`) : il est injecté à temps, contrairement à l'iframe `/id` où
 // vit l'éditeur. Il pose le piège sur la fenêtre de l'iframe pendant qu'elle se charge
 // et y dépose le contexte capturé, que le script de l'iframe reprend s'il arrive trop
-// tard pour capturer lui-même (voir surveillerIframeId).
-if (window === window.top && !isole) {
-  void surveillerIframeId(document, win => captureContext(win).then(ctx => {
-    log("contexte iD capturé depuis le cadre principal, transmis à l'iframe de l'éditeur");
-    return ctx;
-  })).then(resultat => {
+// tard pour capturer lui-même (voir surveillerIframeId). Il le refait à chaque
+// rechargement de l'iframe (bridge/relance.ts).
+//
+// Dans le monde isolé de Firefox aussi : c'est là que l'iframe arrive le plus souvent
+// trop tard — systématiquement sur une machine qui charge iD vite, où les rechargements
+// ne changeaient rien tant que personne ne piégeait le nouveau document. Le piège est
+// alors posé dans la page de l'iframe avec les outils de Firefox, et le dépôt passe par
+// la page (bridge/monde-isole.ts).
+if (window === window.top && (!isole || outils)) {
+  const signaler = (resultat: 'piege' | 'trop-tard' | 'absente'): void => {
     if (resultat === 'piege') log("piège posé depuis le cadre principal sur l'iframe de l'éditeur (en cours de chargement)");
     if (resultat === 'trop-tard') {
       log("iframe de l'éditeur déjà chargée quand le cadre principal l'a vue : pas de piège posé");
     }
-  });
+  };
+  const capture = (): void =>
+    log("contexte iD capturé depuis le cadre principal, transmis à l'iframe de l'éditeur");
+
+  if (isole) {
+    void surveillerIframeId(document, win => {
+      const o = outilsFirefox(win);
+      if (!o) return new Promise<never>(() => {});
+      const m = creerMembrane(o);
+      return captureContextIsole(o, m).then(ctx => { capture(); return { o, ctxPage: m.versPage(ctx) }; });
+    }, undefined, {
+      deposer: (win, r) => deposerContexteIsole(r.o, r.ctxPage, win),
+      signaler,
+    }).then(signaler);
+  } else {
+    void surveillerIframeId(document, win => captureContext(win).then(ctx => { capture(); return ctx; }),
+      undefined, { signaler }).then(signaler);
+  }
 }
 
 void (async () => {
@@ -97,7 +121,9 @@ void (async () => {
   // Dans le monde isolé de Firefox, le cadre principal ne capture pas (voir plus haut) :
   // une injection tardive de l'iframe n'y a aucun autre recours que le rechargement
   // borné de l'iframe (bridge/relance.ts). Constaté sur la v0.4.2, qui l'avait retiré.
-  if (injecteApresAmorcage(etatInjection) && looksLikeIdDocument(document) && !contexteDejaDepose(window)) {
+  const dejaDepose = (): boolean =>
+    outils ? contexteDejaDeposeIsole(outils) : contexteDejaDepose(window);
+  if (injecteApresAmorcage(etatInjection) && looksLikeIdDocument(document) && !dejaDepose()) {
     const essai = relancerApresInjectionTardive(stockageDeSession(), () => location.reload());
     if (essai > 0) {
       console.warn(
@@ -117,7 +143,7 @@ void (async () => {
   const etatAvant = etatPiege(window);
   if (etatAvant !== 'absent') log('piège sur `iD` trouvé à l’arrivée :', etatAvant);
   const captureEnCours = outils && membrane
-    ? captureContextIsole(outils, membrane)
+    ? Promise.race([captureContextIsole(outils, membrane), contexteDeposeIsole(outils, membrane, window)])
     : Promise.race([captureContext(), contexteDepose(window)]);
   const capture = await raceCaptureAgainstTimeout(captureEnCours, CAPTURE_TIMEOUT_MS);
   if (capture.status === 'timed-out') {
@@ -149,7 +175,7 @@ void (async () => {
     // Où la capture a décroché : piège jamais traversé par iD.js (« pose »), iD enveloppé
     // mais coreContext() jamais appelé à travers lui (« iD-affecte »), etc.
     log('diagnostic de capture — piège :', etatPiege(window), '· typeof iD :', typeof (window as { iD?: unknown }).iD,
-      '· dépôt du cadre principal :', contexteDejaDepose(window));
+      '· dépôt du cadre principal :', dejaDepose());
     // Diagnostic seulement : distingue un chargement lent (la capture finit par
     // arriver) d'une capture qui n'arrivera jamais. Le greffon reste désactivé.
     const debut = performance.now();

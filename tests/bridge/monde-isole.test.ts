@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   creerMembrane, captureContextIsole, type OutilsPage,
+  deposerContexteIsole, contexteDejaDeposeIsole, contexteDeposeIsole,
 } from '../../src/bridge/monde-isole';
 
 /**
@@ -144,5 +145,35 @@ describe('captureContextIsole — piéger `iD` dans la page depuis le monde isol
     const m = creerMembrane(outils);
     void captureContextIsole(outils, m);
     expect(page.eval('iD')).toBe('tiers');
+  });
+});
+
+// Le cadre principal et l'iframe ont chacun leur monde isolé : ce que l'un pose sur sa vue
+// filtrée de la fenêtre, l'autre ne le voit pas. Le dépôt passe donc par la page.
+describe('dépôt du contexte par la page, entre les mondes isolés des deux cadres', () => {
+  it('le contexte capturé par le cadre principal est repris par l’iframe, déjà là', async () => {
+    const mCadre = creerMembrane(outils);
+    const promesse = captureContextIsole(outils, mCadre);
+    page.eval(`window.iD = { coreContext: function () { return { map: function () { return 'carte'; } }; } };
+               iD.coreContext();`);
+    const ctx = await promesse;
+    deposerContexteIsole(outils, mCadre.versPage(ctx), page);
+
+    expect(contexteDejaDeposeIsole(outils)).toBe(true);
+    const repris: any = await contexteDeposeIsole(outils, creerMembrane(outils), page);
+    expect(repris.map()).toBe('carte');
+  });
+
+  it('le contexte déposé plus tard est attendu', async () => {
+    expect(contexteDejaDeposeIsole(outils)).toBe(false);
+    const promesse = contexteDeposeIsole(outils, creerMembrane(outils), page);
+    const brut = page.eval(`({ marqueur: 'plus-tard' })`);
+    deposerContexteIsole(outils, brut, page);
+    expect(((await promesse) as any).marqueur).toBe('plus-tard');
+  });
+
+  it('le dépôt n’est pas énumérable dans la page', () => {
+    deposerContexteIsole(outils, page.eval('({})'), page);
+    expect(page.eval('Object.keys(window).some(function (k) { return k.indexOf("sbOsm") >= 0; })')).toBe(false);
   });
 });
