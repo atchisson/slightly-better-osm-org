@@ -47,6 +47,9 @@ type Forme = { ring: Ring; holes: Ring[]; nature: 'batiment' | 'piscine' | 'surf
 /** Immobilité du curseur avant d'interroger la DGFiP : une requête par arrêt, pas par mouvement. */
 const DELAI_RECENTS_MS = 250;
 
+/** Attente maximale de la DGFiP pour un clic donné sans aperçu préalable. */
+const ATTENTE_CLIC_RECENT_MS = 5000;
+
 export interface CadastreMode {
   enable(): void;
   disable(): void;
@@ -507,8 +510,14 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
     let b = recents.enMemoire(insee, pt);
     let exiger = exigerDansLaVue;
     if (!b) {
-      b = await recents.chercher(insee, pt);
-      if (!b || !dansLaVue(pt)) return;
+      // Attente bornée : rien ne se voit pendant ce temps, et une maison créée vingt
+      // secondes plus tard surprendrait en plein autre travail. Le clic survit en revanche
+      // au relâchement de Ctrl, comme le clic différé (voir `attente`).
+      const ctrl = new AbortController();
+      const minuteur = setTimeout(() => ctrl.abort(), ATTENTE_CLIC_RECENT_MS);
+      b = await recents.chercher(insee, pt, ctrl.signal);
+      clearTimeout(minuteur);
+      if (!b || ctrl.signal.aborted || !dansLaVue(pt)) return;
       exiger = true;
     }
     // L'attribution porte l'année du bâtiment à la DGFiP, pas le millésime de l'export.

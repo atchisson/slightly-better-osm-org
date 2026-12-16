@@ -1315,6 +1315,26 @@ describe('mode cadastre', () => {
       expect(created).toHaveLength(0);
     });
 
+    it('un clic dont la réponse dépasse 5 s ne crée rien, même si elle finit par arriver', async () => {
+      vi.useFakeTimers();
+      try {
+        const f = faussesRecentes();
+        const mode = modeAvec(f.recents);
+        mode.enable();
+        await mode.whenReady();
+        const clic = mode.clickAt(DEDANS);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.recents.chercher).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(5100);
+        expect(f.enAttente[0]!.signal!.aborted).toBe(true);
+        f.enAttente[0]!.d.resolve(RECENT);
+        await clic;
+        expect(created).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('un bâtiment OSM qui couvre déjà le récent : aperçu en refus, clic refusé', async () => {
       bridge.buildingsNear = () => [{ id: 'w9', ring: carre(0.5, 0.5) as any }];
       const f = faussesRecentes();

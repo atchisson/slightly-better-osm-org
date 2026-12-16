@@ -71,6 +71,11 @@ describe('lireBatimentRecent', () => {
     expect(lireBatimentRecent(reponse(avecCour), PT)!.holes).toHaveLength(1);
   });
 
+  it('écarte une cour située hors du contour retenu (bâtiment en plusieurs parties)', () => {
+    const multi = membre('multi', '2026-10-01T00:00:00', carrePos(4.3600, 44.4908, 0.0006), [carrePos(4.3620, 44.4920, 0.0001)]);
+    expect(lireBatimentRecent(reponse(multi), PT)!.holes).toEqual([]);
+  });
+
   it('rend null hors de tout bâtiment, sur une page d’erreur ou une réponse vide', () => {
     expect(lireBatimentRecent(GML, [4.3590, 44.4900])).toBeNull();
     expect(lireBatimentRecent('<!doctype html><html><body><h1>État HTTP 400 – Bad Request</h1></body></html>', PT)).toBeNull();
@@ -100,6 +105,22 @@ describe('createRecents', () => {
     const r = createRecents(repondant(GML) as unknown as typeof fetch);
     await r.chercher('07061', PT);
     expect(r.enMemoire('07062', PT)).toBeNull();
+  });
+
+  it('signale en console une réponse 200 qui n’est pas du GML (page anti-robots)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const r = createRecents(repondant('<!doctype html><html><body>Mire</body></html>') as unknown as typeof fetch);
+    expect(await r.chercher('07061', PT)).toBeNull();
+    expect(warn).toHaveBeenCalledWith('[sb-osm] bâtiments récents indisponibles :', 'réponse illisible');
+    warn.mockRestore();
+  });
+
+  it('ne signale rien quand la réponse GML est simplement vide', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const r = createRecents(repondant(reponse()) as unknown as typeof fetch);
+    expect(await r.chercher('07061', PT)).toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('rend null sur une panne, un refus ou une requête annulée, sans lever', async () => {

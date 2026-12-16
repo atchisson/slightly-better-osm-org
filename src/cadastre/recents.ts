@@ -90,7 +90,10 @@ export function lireBatimentRecent(gml: string, pt: LonLat): BatimentRecent | nu
       .map(anneauDe)
       .filter((h): h is Ring => h !== null)
       .map(h => dropCollinear(h))
-      .filter(h => !isDegenerate(h));
+      // Un membre en plusieurs parties porte les cours de toutes ses parties : seule une
+      // cour contenue dans le contour retenu lui appartient. Une autre donnerait un
+      // multipolygone invalide (anneau intérieur hors de l'extérieur).
+      .filter(h => !isDegenerate(h) && h.every(p => pointInRing(p, ring)));
     if (holes.some(h => pointInRing(pt, h))) continue; // le point est dans une cour
     return { id, ring, holes, annee };
   }
@@ -125,7 +128,11 @@ export function createRecents(fetchFn: typeof fetch = (...a) => fetch(...a)): Re
       try {
         const rep = await fetchFn(urlBatimentRecent(insee, pt), { signal });
         if (!rep.ok) { signaler(`HTTP ${rep.status}`); return null; }
-        const b = lireBatimentRecent(await rep.text(), pt);
+        const corps = await rep.text();
+        // Une page HTML servie en 200 (filtre anti-robots, erreur) n'est pas « aucun
+        // bâtiment ici » : sans ce signal, un blocage serait indiscernable d'un terrain vide.
+        if (!corps.includes('FeatureCollection')) { signaler('réponse illisible'); return null; }
+        const b = lireBatimentRecent(corps, pt);
         if (!b) return null;
         const liste = memoire.get(insee) ?? [];
         const connu = liste.find(x => x.id === b.id);
