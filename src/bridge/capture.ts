@@ -536,6 +536,41 @@ function namespaceID(): any {
   return fournisseurNamespace();
 }
 
+/** Pas du sondage d'attendreInitialisation : une image, sans coût mesurable. */
+const SONDE_INIT_MS = 16;
+
+/**
+ * Attend que `init()` ait posé les primitives du contexte, bornée par `timeoutMs`. Rend
+ * `true` dès qu'elles sont toutes là, `false` à l'échéance. Ne lève et ne rejette jamais.
+ *
+ * Le piège résout à l'APPEL de `coreContext()`, avant `.init()` : dans iD 2.43,
+ * `graph`, `perform`… valent `void 0` jusqu'à `init()`. On comptait sur la chaîne
+ * synchrone d'osm.org pour qu'`init()` soit passé avant nos microtâches. Constaté en réel
+ * (Firefox, piège posé par le cadre principal) : ce n'est pas garanti, et le greffon se
+ * désactivait sur « graph manquant ». Le sondage reprend dans des tâches ultérieures,
+ * après la fin de l'amorçage.
+ */
+export function attendreInitialisation(ctx: unknown, timeoutMs: number): Promise<boolean> {
+  const pret = (): boolean => {
+    try {
+      const c = ctx as Record<string, unknown>;
+      return PRIMITIVES.every(k => typeof c[k] === 'function');
+    } catch {
+      return false;
+    }
+  };
+  return new Promise(resolve => {
+    if (pret()) { resolve(true); return; }
+    const fin = Date.now() + timeoutMs;
+    const sonder = (): void => {
+      if (pret()) { resolve(true); return; }
+      if (Date.now() >= fin) { resolve(false); return; }
+      setTimeout(sonder, SONDE_INIT_MS);
+    };
+    setTimeout(sonder, 0);
+  });
+}
+
 /** Auto-test : refuse un contexte auquel manque une primitive attendue. */
 export function makeBridge(ctx: unknown): IdBridge {
   const c = ctx as Record<string, unknown>;

@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   captureContext, makeBridge, raceCaptureAgainstTimeout, waitForSurface, looksLikeIdDocument,
   injecteApresAmorcage, deposerContexte, contexteDepose, contexteDejaDepose, surveillerIframeId,
-  etatPiege, mondeExecution,
+  etatPiege, mondeExecution, attendreInitialisation,
 } from '../../src/bridge/capture';
 
 describe('captureContext', () => {
@@ -1502,5 +1502,38 @@ describe('surveillerIframeId — poser le piège depuis le cadre principal', () 
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// Constaté en réel (Firefox, iD 2.43.1, piège posé par le cadre principal) : le contexte
+// arrivait à makeBridge AVANT `init()`, qui seul pose `graph`, `perform`… (`void 0`
+// jusque-là). Le greffon se désactivait sur « graph manquant ».
+describe('attendreInitialisation — le contexte capturé avant init()', () => {
+  const PRIMS = ['map', 'history', 'graph', 'projection', 'perform', 'enter', 'container'];
+  const contexteComplet = (): Record<string, unknown> =>
+    Object.fromEntries(PRIMS.map(k => [k, () => undefined]));
+
+  it('résout true tout de suite quand le contexte est déjà initialisé', async () => {
+    await expect(attendreInitialisation(contexteComplet(), 30000)).resolves.toBe(true);
+  });
+
+  it('attend que init() pose graph et perform, sans aller jusqu’à l’échéance', async () => {
+    const ctx = contexteComplet();
+    ctx.graph = undefined;
+    ctx.perform = undefined;
+    const debut = Date.now();
+    setTimeout(() => { ctx.graph = () => 'g'; ctx.perform = () => 'p'; }, 20);
+    await expect(attendreInitialisation(ctx, 2000)).resolves.toBe(true);
+    expect(Date.now() - debut).toBeLessThan(1000);
+  });
+
+  it('résout false à l’échéance si le contexte ne s’initialise jamais', async () => {
+    const ctx = contexteComplet();
+    ctx.graph = undefined;
+    await expect(attendreInitialisation(ctx, 50)).resolves.toBe(false);
+  });
+
+  it('ne lève jamais sur un contexte qui n’est pas un objet', async () => {
+    await expect(attendreInitialisation(null, 30)).resolves.toBe(false);
   });
 });

@@ -2,7 +2,7 @@ import {
   captureContext, makeBridge, raceCaptureAgainstTimeout, CAPTURE_TIMEOUT_MS,
   SURFACE_READY_TIMEOUT_MS, DISABLE_HINT, looksLikeIdDocument, makeNavigation,
   injecteApresAmorcage, surveillerIframeId, contexteDepose, contexteDejaDepose, etatPiege,
-  mondeExecution, definirNamespaceID,
+  mondeExecution, definirNamespaceID, attendreInitialisation,
 } from './bridge/capture';
 import {
   outilsFirefox, creerMembrane, captureContextIsole,
@@ -188,6 +188,10 @@ void (async () => {
 
   // Capture réussie : un futur retard d'injection dans cet onglet repart de zéro.
   oublierRelances(stockageDeSession());
+
+  // Le contexte peut arriver avant `init()`, qui seul pose `graph`, `perform`… (voir
+  // attendreInitialisation). À l'échéance, makeBridge nomme la primitive manquante.
+  await attendreInitialisation(capture.context, SURFACE_READY_TIMEOUT_MS);
 
   let bridge;
   try {
