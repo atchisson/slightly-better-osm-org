@@ -410,7 +410,7 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
     overlay?.show(r.ring, doublonDe(r, bridge.mapExtent()) ? 'refus' : 'ok', r.holes);
   };
 
-  const formeRecente = (b: BatimentRecent): Forme => ({ ring: b.ring, holes: b.holes, nature: 'batiment' });
+  const formeRecente = (b: BatimentRecent): Forme => ({ ring: b.ring, holes: b.holes, nature: b.nature });
 
   /**
    * Survol hors de tout bâtiment Etalab : un bâtiment récent déjà obtenu s'affiche tout de
@@ -520,9 +520,10 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
       if (!b || ctrl.signal.aborted || !dansLaVue(pt)) return;
       exiger = true;
     }
-    // L'attribution porte l'année du bâtiment à la DGFiP, pas le millésime de l'export.
-    await creerContour({ ring: b.ring, holes: b.holes, nature: 'batiment' },
-      buildingTags({ isolatedLight: false, millesime: b.annee }), b.annee, pt, exiger);
+    // L'attribution porte l'année de l'objet à la DGFiP, pas le millésime de l'export.
+    const tags = b.nature === 'piscine' ? poolTags(b.annee)
+      : buildingTags({ isolatedLight: false, millesime: b.annee });
+    await creerContour(formeRecente(b), tags, b.annee, pt, exiger);
   };
 
   /**

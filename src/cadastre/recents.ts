@@ -1,9 +1,11 @@
 import { dropCollinear, isDegenerate } from '../geometry/clean';
 import { pointInRing } from '../geometry/union';
 import type { LonLat, Ring } from '../geometry/types';
+import { decoderPng, empriseHydro, lirePiscine, urlImageHydro, type ImageAlpha } from './hydro';
 
 /**
- * Bâtiments ajoutés au cadastre depuis le dernier export Etalab, lus en direct sur le
+ * Objets ajoutés au cadastre depuis le dernier export Etalab — bâtiments, et piscines
+ * (cadastre/hydro.ts) —, lus en direct sur le
  * serveur de plan de la DGFiP. Voir docs/superpowers/specs/2026-12-16-batiments-recents-design.md.
  *
  * Le fond « Cadastre » d'iD redirige vers ce même serveur : il montre le cadastre du jour,
@@ -21,8 +23,13 @@ export interface BatimentRecent {
   ring: Ring;
   /** Cours intérieures. */
   holes: Ring[];
-  /** Année de `beginLifespanVersion` : le millésime de l'attribution. */
+  /**
+   * Millésime de l'attribution : année de `beginLifespanVersion` pour un bâtiment ; pour
+   * une piscine, lue sur l'image sans date, l'année où le cadastre du jour la montre.
+   */
   annee: string;
+  /** Bâtiment (GML de BU.Building) ou piscine (image de la couche HYDRO, cadastre/hydro.ts). */
+  nature: 'batiment' | 'piscine';
 }
 
 /** Demi-côté de l'emprise interrogée, en degrés (une trentaine de mètres). */
@@ -95,19 +102,26 @@ export function lireBatimentRecent(gml: string, pt: LonLat): BatimentRecent | nu
       // multipolygone invalide (anneau intérieur hors de l'extérieur).
       .filter(h => !isDegenerate(h) && h.every(p => pointInRing(p, ring)));
     if (holes.some(h => pointInRing(pt, h))) continue; // le point est dans une cour
-    return { id, ring, holes, annee };
+    return { id, ring, holes, annee, nature: 'batiment' };
   }
   return null;
 }
 
 export interface Recents {
-  /** Bâtiment déjà obtenu dans cette commune qui contient `pt`, sans requête. */
+  /** Objet déjà obtenu dans cette commune qui contient `pt`, sans requête. */
   enMemoire(insee: string, pt: LonLat): BatimentRecent | null;
-  /** Interroge la DGFiP au point. Ne lève jamais : panne, refus ou annulation rendent null. */
+  /**
+   * Interroge la DGFiP au point : un bâtiment d'abord, une piscine sinon. Ne lève jamais :
+   * panne, refus ou annulation rendent null.
+   */
   chercher(insee: string, pt: LonLat, signal?: AbortSignal): Promise<BatimentRecent | null>;
 }
 
-export function createRecents(fetchFn: typeof fetch = (...a) => fetch(...a)): Recents {
+export function createRecents(
+  fetchFn: typeof fetch = (...a) => fetch(...a),
+  decoder: (blob: Blob) => Promise<ImageAlpha> = decoderPng,
+  anneeCourante: () => string = () => String(new Date().getFullYear()),
+): Recents {
   const memoire = new Map<string, BatimentRecent[]>();
   const signales = new Set<string>();
 
@@ -117,7 +131,32 @@ export function createRecents(fetchFn: typeof fetch = (...a) => fetch(...a)): Re
   const signaler = (raison: string): void => {
     if (signales.has(raison)) return;
     signales.add(raison);
-    console.warn('[sb-osm] bâtiments récents indisponibles :', raison);
+    console.warn('[sb-osm] objets récents du cadastre indisponibles :', raison);
+  };
+
+  const retenir = (insee: string, b: BatimentRecent): BatimentRecent => {
+    const liste = memoire.get(insee) ?? [];
+    const connu = liste.find(x => x.id === b.id);
+    if (connu) return connu;
+    liste.push(b);
+    memoire.set(insee, liste);
+    return b;
+  };
+
+  /** Piscine sous `pt`, lue sur l'image de la couche HYDRO. */
+  const chercherPiscine = async (insee: string, pt: LonLat, signal?: AbortSignal): Promise<BatimentRecent | null> => {
+    const emprise = empriseHydro(pt);
+    const rep = await fetchFn(urlImageHydro(insee, emprise), { signal });
+    if (!rep.ok) { signaler(`HTTP ${rep.status}`); return null; }
+    // Une erreur du serveur arrive en HTML, parfois avec un 200.
+    if (!(rep.headers.get('content-type') ?? '').startsWith('image/png')) { signaler('image illisible'); return null; }
+    const img = await decoder(await rep.blob());
+    if (signal?.aborted) return null;
+    const ring = lirePiscine(img, emprise, pt);
+    if (!ring) return null;
+    // Pas d'identifiant sur une image : la position du premier sommet en tient lieu.
+    const id = `piscine:${ring[0]![0].toFixed(7)},${ring[0]![1].toFixed(7)}`;
+    return { id, ring, holes: [], annee: anneeCourante(), nature: 'piscine' };
   };
 
   return {
@@ -131,15 +170,10 @@ export function createRecents(fetchFn: typeof fetch = (...a) => fetch(...a)): Re
         const corps = await rep.text();
         // Une page HTML servie en 200 (filtre anti-robots, erreur) n'est pas « aucun
         // bâtiment ici » : sans ce signal, un blocage serait indiscernable d'un terrain vide.
+        // Inutile alors de demander l'image : elle subirait le même refus.
         if (!corps.includes('FeatureCollection')) { signaler('réponse illisible'); return null; }
-        const b = lireBatimentRecent(corps, pt);
-        if (!b) return null;
-        const liste = memoire.get(insee) ?? [];
-        const connu = liste.find(x => x.id === b.id);
-        if (connu) return connu;
-        liste.push(b);
-        memoire.set(insee, liste);
-        return b;
+        const b = lireBatimentRecent(corps, pt) ?? await chercherPiscine(insee, pt, signal);
+        return b ? retenir(insee, b) : null;
       } catch (err) {
         if ((err as { name?: unknown })?.name !== 'AbortError') signaler(String((err as Error)?.message ?? err));
         return null;

@@ -1164,7 +1164,7 @@ describe('mode cadastre', () => {
   // Bâtiments ajoutés au cadastre depuis le dernier export Etalab : absents du jeu de
   // données, lus au point visé sur le serveur de la DGFiP (src/cadastre/recents.ts).
   describe('bâtiments récents de la DGFiP', () => {
-    const RECENT: BatimentRecent = { id: 'r1', ring: carre(0.5, 0.5) as Ring, holes: [], annee: '2026' };
+    const RECENT: BatimentRecent = { id: 'r1', ring: carre(0.5, 0.5) as Ring, holes: [], annee: '2026', nature: 'batiment' };
     const DEDANS: LonLat = [0.5005, 0.5005];
     const aperçu = () => container.querySelector('path')?.getAttribute('d') ?? '';
 
@@ -1288,6 +1288,31 @@ describe('mode cadastre', () => {
       expect(created[0]!.ring).toEqual(RECENT.ring);
       expect(created[0]!.tags.building).toBe('yes');
       expect(created[0]!.tags.source).toMatch(/Mise à jour : 2026$/);
+    });
+
+    // Piscine récente : lue sur l'image de la couche HYDRO (src/cadastre/hydro.ts).
+    it('le clic crée une piscine récente avec les tags de piscine, pas de bâtiment', async () => {
+      const f = faussesRecentes();
+      f.memoriser({ ...RECENT, id: 'piscine:1', nature: 'piscine' });
+      const mode = modeAvec(f.recents);
+      mode.enable();
+      await mode.whenReady();
+      await mode.clickAt(DEDANS);
+      expect(created).toHaveLength(1);
+      expect(created[0]!.tags.leisure).toBe('swimming_pool');
+      expect(created[0]!.tags.building).toBeUndefined();
+      expect(created[0]!.tags.source).toMatch(/Mise à jour : 2026$/);
+    });
+
+    it('une piscine récente ne fait pas doublon avec le bâtiment OSM qui la recouvre', async () => {
+      bridge.buildingsNear = () => [{ id: 'w9', ring: carre(0.5, 0.5) as Ring }];
+      const f = faussesRecentes();
+      f.memoriser({ ...RECENT, id: 'piscine:1', nature: 'piscine' });
+      const mode = modeAvec(f.recents);
+      mode.enable();
+      await mode.whenReady();
+      await mode.clickAt(DEDANS);
+      expect(created).toHaveLength(1);
     });
 
     it('un clic sans aperçu interroge puis crée, si le point est encore dans la vue', async () => {

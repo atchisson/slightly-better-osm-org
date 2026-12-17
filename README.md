@@ -17,7 +17,8 @@ curseur apparaît. Un clic le crée, tagué et sélectionné.
 - Porches et appentis rattachés à leur maison
 - Cours intérieures créées en multipolygone
 - Piscines et autres surfaces du cadastre
-- Bâtiments récents, ajoutés au cadastre depuis le dernier export (hachurés en rouge sur le fond) : lus en direct à la DGFiP. Piscines récentes non prises en charge.
+- Bâtiments récents, ajoutés au cadastre depuis le dernier export (hachurés en rouge sur le fond) : lus en direct à la DGFiP.
+- Piscines récentes (hachurées en bleu sur le fond) : contour lu sur l'image du plan de la DGFiP, 300 m² au plus.
 - Refus si le bâtiment est déjà cartographié
 - Clic possible pendant le chargement de la commune : l'objet est créé dès que les données arrivent
 

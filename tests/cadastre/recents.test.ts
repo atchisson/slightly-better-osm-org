@@ -1,5 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { urlBatimentRecent, lireBatimentRecent, createRecents } from '../../src/cadastre/recents';
+import type { ImageAlpha } from '../../src/cadastre/hydro';
 import type { LonLat } from '../../src/geometry/types';
 
 // Réponse réelle de GetFeatureInfo relevée le 2026-12-16 à Chauzon (07061), parcelle 266 :
@@ -111,13 +114,17 @@ describe('createRecents', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const r = createRecents(repondant('<!doctype html><html><body>Mire</body></html>') as unknown as typeof fetch);
     expect(await r.chercher('07061', PT)).toBeNull();
-    expect(warn).toHaveBeenCalledWith('[sb-osm] bâtiments récents indisponibles :', 'réponse illisible');
+    expect(warn).toHaveBeenCalledWith('[sb-osm] objets récents du cadastre indisponibles :', 'réponse illisible');
     warn.mockRestore();
   });
 
   it('ne signale rien quand la réponse GML est simplement vide', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const r = createRecents(repondant(reponse()) as unknown as typeof fetch);
+    const f = vi.fn(async (url: string) => (url.includes('GetMap')
+      ? { ok: true, headers: { get: () => 'image/png' }, blob: async () => new Blob() }
+      : { ok: true, text: async () => reponse() }) as unknown as Response);
+    const vide = async () => ({ largeur: 10, hauteur: 10, alpha: new Uint8Array(100) });
+    const r = createRecents(f as unknown as typeof fetch, vide);
     expect(await r.chercher('07061', PT)).toBeNull();
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
@@ -135,5 +142,66 @@ describe('createRecents', () => {
       return { ok: true, text: async () => GML } as unknown as Response;
     });
     expect(await createRecents(annulable as unknown as typeof fetch).chercher('07061', PT, ctrl.signal)).toBeNull();
+  });
+});
+
+// Piscines récentes : absentes de la réponse GML (couche HYDRO non interrogeable), lues
+// sur l'image de la couche HYDRO. Image réelle de Charpey (26079), voir hydro.test.ts.
+describe('createRecents — piscines récentes lues sur l’image HYDRO', () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/hydro-charpey.json', import.meta.url), 'utf8')) as {
+    largeur: number; hauteur: number; alpha: string;
+  };
+  const charpey = async (): Promise<ImageAlpha> => ({
+    largeur: fixture.largeur, hauteur: fixture.hauteur, alpha: inflateSync(Buffer.from(fixture.alpha, 'base64')),
+  });
+  const PISCINE: LonLat = [5.0995346, 44.9473083];
+  const image = { ok: true, headers: { get: () => 'image/png' }, blob: async () => new Blob() };
+  /** GML vide (aucun bâtiment), image HYDRO en PNG. */
+  const serveur = (gml = reponse(), img: unknown = image) =>
+    vi.fn(async (url: string) => (url.includes('GetMap') ? img : { ok: true, text: async () => gml }) as Response);
+
+  it('rend la piscine sous le curseur, avec l’année courante, quand aucun bâtiment n’y est', async () => {
+    const f = serveur();
+    const p = await createRecents(f as unknown as typeof fetch, charpey, () => '2026').chercher('26079', PISCINE);
+    expect(p).not.toBeNull();
+    expect(p!.nature).toBe('piscine');
+    expect(p!.annee).toBe('2026');
+    expect(p!.holes).toEqual([]);
+    expect(f).toHaveBeenCalledTimes(2);
+    expect(new URL(f.mock.calls[1]![0]).searchParams.get('LAYERS')).toBe('HYDRO');
+  });
+
+  it('garde la piscine obtenue : le même point ne relance pas de requête', async () => {
+    const f = serveur();
+    const r = createRecents(f as unknown as typeof fetch, charpey, () => '2026');
+    const p = await r.chercher('26079', PISCINE);
+    expect(r.enMemoire('26079', PISCINE)).toBe(p);
+    expect(await r.chercher('26079', PISCINE)).toBe(p);
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it('ne demande pas l’image quand un bâtiment récent est sous le curseur', async () => {
+    const f = serveur(GML);
+    const b = await createRecents(f as unknown as typeof fetch, charpey).chercher('07061', PT);
+    expect(b!.nature).toBe('batiment');
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it('ne demande pas l’image quand la DGFiP a déjà refusé la requête GML', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const f = serveur('<!doctype html><html><body>Mire</body></html>');
+    expect(await createRecents(f as unknown as typeof fetch, charpey).chercher('26079', PISCINE)).toBeNull();
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it('signale une image refusée (page d’erreur à la place du PNG)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const erreur = { ok: true, headers: { get: () => 'text/html' }, blob: async () => new Blob() };
+    const decoder = vi.fn(charpey);
+    const f = serveur(reponse(), erreur);
+    expect(await createRecents(f as unknown as typeof fetch, decoder).chercher('26079', PISCINE)).toBeNull();
+    expect(decoder).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('[sb-osm] objets récents du cadastre indisponibles :', 'image illisible');
+    warn.mockRestore();
   });
 });
