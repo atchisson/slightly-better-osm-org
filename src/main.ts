@@ -1,8 +1,8 @@
 import {
   captureContext, makeBridge, raceCaptureAgainstTimeout, CAPTURE_TIMEOUT_MS,
-  SURFACE_READY_TIMEOUT_MS, DISABLE_HINT, looksLikeIdDocument, makeNavigation,
+  SURFACE_READY_TIMEOUT_MS, INIT_TIMEOUT_MS, DISABLE_HINT, looksLikeIdDocument, makeNavigation,
   injecteApresAmorcage, surveillerIframeId, contexteDepose, contexteDejaDepose, etatPiege,
-  mondeExecution, definirNamespaceID, attendreInitialisation,
+  mondeExecution, definirNamespaceID, attendreInitialisation, primitivesAbsentes,
 } from './bridge/capture';
 import {
   outilsFirefox, creerMembrane, captureContextIsole,
@@ -191,7 +191,19 @@ void (async () => {
 
   // Le contexte peut arriver avant `init()`, qui seul pose `graph`, `perform`… (voir
   // attendreInitialisation). À l'échéance, makeBridge nomme la primitive manquante.
-  await attendreInitialisation(capture.context, SURFACE_READY_TIMEOUT_MS);
+  const debutInit = performance.now();
+  log(`attente de init() d'iD (jusqu'à ${INIT_TIMEOUT_MS / 1000} s) · primitives absentes :`,
+    primitivesAbsentes(capture.context).join(', ') || 'aucune');
+  const initOk = await attendreInitialisation(capture.context, INIT_TIMEOUT_MS);
+  if (!initOk) {
+    console.warn(
+      `[sb-osm] init() d'iD n'a pas posé les primitives du contexte en ${INIT_TIMEOUT_MS / 1000} s ` +
+      `(attendu ${((performance.now() - debutInit) / 1000).toFixed(1)} s) · absentes : ` +
+      `${primitivesAbsentes(capture.context).join(', ')} · document « ${document.readyState} ».`,
+    );
+  } else {
+    log(`init() d'iD passé après ${((performance.now() - debutInit) / 1000).toFixed(1)} s`);
+  }
 
   let bridge;
   try {
@@ -211,6 +223,7 @@ void (async () => {
   // les écouteurs, ni le bouton — avant que ce signal ne soit au vert, exactement comme
   // pour les deux autres chemins de désactivation ci-dessus : si l'attente expire,
   // l'utilisatrice ne voit tout simplement jamais apparaître le bouton.
+  log('attente de la surface de carte…');
   const surfaceReady = await bridge.whenSurfaceReady();
   if (!surfaceReady) {
     console.warn(
@@ -245,7 +258,17 @@ void (async () => {
   // l'origine des coordonnées sans rien dire. La connaissance est maintenant dans le
   // bridge, qui dit son repli en console, et l'overlay lit la même source : il ne peut
   // plus y avoir deux origines qui divergent.
-  const surface = bridge.surfaceNode();
+  // Relu à CHAQUE usage, jamais gardé : constaté en réel (Firefox, deuxième machine), iD
+  // recrée son `svg.surface` après l'attente de whenSurfaceReady. Un nœud saisi ici
+  // devenait un SVG mort (0×0, déconnecté) : survol, clic, plus rien n'arrivait. Les
+  // écouteurs sont donc posés sur le document et filtrés par la surface COURANTE.
+  const surfaceActuelle = (): Element => bridge.surfaceNode();
+  const surSurface = (type: string, fn: (e: Event) => void, capture = false): void => {
+    document.addEventListener(type, (e) => {
+      const t = e.target as Node | null;
+      if (t && typeof t.nodeType === 'number' && surfaceActuelle().contains(t)) fn(e);
+    }, capture);
+  };
 
   // offsetX/offsetY sont relatifs à e.target, pas forcément à `surface` : dans un SVG,
   // e.target est souvent un élément descendant (un <path>, un <g>...) dont l'origine
@@ -259,7 +282,7 @@ void (async () => {
     e.shiftKey ? 'inserer' : 'deplacer';
 
   const ecranRelatif = (e: MouseEvent): [number, number] => {
-    const rect = surface.getBoundingClientRect();
+    const rect = surfaceActuelle().getBoundingClientRect();
     return [e.clientX - rect.left, e.clientY - rect.top];
   };
   const toLonLat = (e: MouseEvent): LonLat => bridge.invert(ecranRelatif(e));
@@ -295,7 +318,7 @@ void (async () => {
   });
 
   let frame = 0;
-  surface.addEventListener('mousemove', (e) => {
+  surSurface('mousemove', (e) => {
     const ev = e as MouseEvent;
     if (!improve.isEnabled() && !mode.isEnabled()) return;
     // Un seul étranglement par image pour les deux modes : `mousemove` dépasse
@@ -312,7 +335,14 @@ void (async () => {
   // Le curseur qui quitte la carte est un des chemins de sortie de l'overlay (voir
   // src/mode.ts) : sans ce signal, le dernier contour survolé resterait affiché,
   // pointant vers un endroit que le curseur a quitté.
-  surface.addEventListener('mouseleave', () => {
+  document.addEventListener('mouseout', (e) => {
+    const s = surfaceActuelle();
+    const t = e.target as Node | null;
+    const vers = e.relatedTarget as Node | null;
+    // `mouseleave` ne bubble pas : on lit `mouseout`, et on ignore les passages entre
+    // descendants de la surface.
+    if (!t || typeof t.nodeType !== 'number' || !s.contains(t)) return;
+    if (vers && typeof vers.nodeType === 'number' && s.contains(vers)) return;
     improve.hoverEnd();
     if (!mode.isEnabled()) return;
     cancelAnimationFrame(frame);
@@ -331,7 +361,7 @@ void (async () => {
   // explicitement le `mousedown` et le `click` qui pourraient malgré tout arriver,
   // sans quoi iD désélectionnerait la voie juste après qu'on l'a corrigée.
   let traite = false;
-  surface.addEventListener('pointerdown', (e) => {
+  surSurface('pointerdown', (e) => {
     const ev = e as PointerEvent;
     if (!improve.isEnabled()) return;
     if (!improve.clickAt(ecranRelatif(ev), intentionDe(ev))) return;
@@ -341,7 +371,7 @@ void (async () => {
   }, true);
 
   for (const type of ['mousedown', 'click'] as const) {
-    surface.addEventListener(type, (e) => {
+    surSurface(type, (e) => {
       if (!traite) return;
       if (type === 'click') traite = false;
       e.preventDefault();
@@ -349,8 +379,36 @@ void (async () => {
     }, true);
   }
 
-  surface.addEventListener('click', (e) => {
-    if (traite || !mode.isEnabled()) return;
+  // Diagnostic : où meurent les clics ? Écouteurs en capture sur la fenêtre, donc avant
+  // ceux d'iD ; ils ne parlent que si Ctrl est enfoncé ou le mode armé.
+  for (const type of ['pointerdown', 'pointerup', 'click'] as const) {
+    window.addEventListener(type, (e) => {
+      const ev = e as MouseEvent;
+      if (!ev.ctrlKey && !mode.isEnabled()) return;
+      const cible = ev.target as Element | null;
+      log(`${type} · Ctrl : ${ev.ctrlKey} · mode armé : ${mode.isEnabled()} · sur la carte : ${!!cible && surfaceActuelle().contains(cible)} · cible : ${cible?.tagName ?? '?'}`);
+      if (type === 'click') {
+        const chaine = (n: Element | null): string => {
+          const p: string[] = [];
+          for (let i = 0; n && i < 6; i++, n = n.parentElement) p.push(`${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${n.getAttribute('class') ? '.' + n.getAttribute('class')!.split(/\s+/).join('.') : ''}`);
+          return p.join(' < ');
+        };
+        const surface = surfaceActuelle();
+        const r = surface.getBoundingClientRect();
+        log('diagnostic clic · cible :', chaine(cible), '· surface écoutée :', chaine(surface),
+          `· ${Math.round(r.width)}×${Math.round(r.height)} · connectée : ${surface.isConnected}`,
+          `· même document : ${!!cible && cible.ownerDocument === surface.ownerDocument}`,
+          `· svg.surface dans ce document : ${document.querySelectorAll('svg.surface').length}`);
+      }
+    }, true);
+  }
+
+  surSurface('click', (e) => {
+    if (traite || !mode.isEnabled()) {
+      if ((e as MouseEvent).ctrlKey) log(`clic ignoré · mode armé : ${mode.isEnabled()} · pris par l'amélioration de tracé : ${traite}`);
+      return;
+    }
+    log('clic reçu en mode cadastre', toLonLat(e as MouseEvent));
     void mode.clickAt(toLonLat(e as MouseEvent));
   });
 

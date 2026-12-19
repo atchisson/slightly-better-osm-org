@@ -92,7 +92,16 @@ export function createOverlay(bridge: IdBridge): Overlay {
   let currentHoles: Ring[] = [];
   let cible: { loc: LonLat; kind: 'noeud' | 'segment'; partage: boolean } | null = null;
 
+  // iD peut recréer son `svg.surface` après notre pose (constaté en réel) : le calque
+  // partirait avec l'ancien nœud, déconnecté. On le rattache à la surface COURANTE avant
+  // chaque dessin ; sans effet, et sans coût, quand il y est déjà.
+  const rattacher = (): void => {
+    const s = bridge.surfaceNode();
+    if (svg.parentNode !== s) s.appendChild(svg);
+  };
+
   const drawTarget = (): void => {
+    rattacher();
     if (!cible) { marque.setAttribute('visibility', 'hidden'); return; }
     const [x, y] = bridge.project(cible.loc);
     marque.setAttribute('cx', String(x));

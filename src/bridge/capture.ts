@@ -7,7 +7,7 @@ import type { Navigation } from '../remote/onglet';
 import { fusionnerComment, fusionnerSource } from '../remote/changeset';
 
 // `storage` ne figure PAS ici : il n'existe plus sur le contexte (spike du 2026-09-23).
-const PRIMITIVES = ['map', 'history', 'graph', 'projection', 'perform', 'enter', 'container'] as const;
+export const PRIMITIVES = ['map', 'history', 'graph', 'projection', 'perform', 'enter', 'container'] as const;
 
 // Rappel partagé par les trois messages de désactivation (auto-test makeBridge,
 // garde coreContext figé ici même, et le chien de garde de src/main.ts) : le dépôt
@@ -54,6 +54,17 @@ export const CAPTURE_TIMEOUT_MS = 8000;
  * de laisser le greffon paraître accroché indéfiniment.
  */
 export const SURFACE_READY_TIMEOUT_MS = 5000;
+
+/**
+ * Délai avant d'abandonner l'attente de `init()` (primitives du contexte : `graph`…).
+ *
+ * Distinct du précédent, et bien plus long : constaté sur une machine plus lente (Firefox,
+ * cache froid), `init()` n'est pas passé 5 s après l'appel de `coreContext()` — le greffon
+ * se désactivait sur « graph manquant » alors que l'éditeur finissait de démarrer. Attendre
+ * ne coûte rien (sondage à 16 ms) ; l'échéance ne sert qu'à ne pas sonder indéfiniment si
+ * `init()` n'est jamais appelé.
+ */
+export const INIT_TIMEOUT_MS = 30_000;
 
 /**
  * Fait la course entre `capture` (la promesse de captureContext()) et un délai de
@@ -321,9 +332,29 @@ function poserAccesseur(cible: object, piege: Piege): (value: any) => void {
       return function (this: unknown, ...args: unknown[]) {
         const ctx = value.apply(this, args);
         piege.appele = true;
-        for (const abonne of piege.abonnes) {
-          try { abonne(ctx); } catch { /* un abonné ne doit jamais casser l'amorçage d'iD */ }
-        }
+        const prevenir = (): void => {
+          for (const abonne of piege.abonnes) {
+            try { abonne(ctx); } catch { /* un abonné ne doit jamais casser l'amorçage d'iD */ }
+          }
+        };
+        // Le contexte qui compte est celui dont `init()` est appelé : constaté en réel
+        // (Firefox, deuxième machine), un autre `coreContext()` peut précéder celui
+        // d'osm.org, et le premier instancié restait sans `graph` ni `perform` pour
+        // toujours. On prévient donc à la FIN de `init()`, quand les primitives sont
+        // posées. Pas de `init` à envelopper : on prévient tout de suite, comme avant.
+        let enveloppe = false;
+        try {
+          const init = (ctx as { init?: unknown }).init;
+          if (typeof init === 'function') {
+            (ctx as { init: unknown }).init = function (this: unknown, ...a: unknown[]) {
+              const r = init.apply(this, a);
+              prevenir();
+              return r;
+            };
+            enveloppe = true;
+          }
+        } catch { /* contexte figé ou illisible : repli ci-dessous */ }
+        if (!enveloppe) prevenir();
         return ctx;
       };
     },
@@ -569,6 +600,12 @@ export function attendreInitialisation(ctx: unknown, timeoutMs: number): Promise
     };
     setTimeout(sonder, 0);
   });
+}
+
+/** Les primitives du contexte qui ne sont pas (encore) des fonctions. Ne lève jamais. */
+export function primitivesAbsentes(ctx: unknown): string[] {
+  const c = ctx as Record<string, unknown>;
+  return PRIMITIVES.filter(k => { try { return typeof c[k] !== 'function'; } catch { return true; } });
 }
 
 /** Auto-test : refuse un contexte auquel manque une primitive attendue. */
@@ -1086,9 +1123,22 @@ function buildBridge(c: any): IdBridge {
       // `container.querySelector('svg.surface') ?? container`, dont le repli silencieux
       // changeait l'origine des coordonnées sans le dire.
       const container = c.container().node() as HTMLElement;
-      const surface = typeof container?.querySelector === 'function'
-        ? container.querySelector('svg.surface')
-        : null;
+      // Plusieurs `svg.surface` peuvent coexister (constaté en réel : le premier du DOM
+      // n'était pas celui qui reçoit les clics de la carte). La carte principale est la
+      // plus grande ; à égalité (jsdom, tout à zéro), le premier du DOM.
+      const candidats = typeof container?.querySelectorAll === 'function'
+        ? [...container.querySelectorAll('svg.surface')]
+        : [];
+      if (candidats.length > 1) {
+        console.log('[sb-osm] plusieurs svg.surface :', candidats.map(n =>
+          `${n.getAttribute('class')} ${Math.round(n.getBoundingClientRect().width)}×${Math.round(n.getBoundingClientRect().height)}`));
+      }
+      const aire = (n: Element): number => {
+        const r = n.getBoundingClientRect();
+        return r.width * r.height;
+      };
+      const surface = candidats.reduce<Element | null>(
+        (m, n) => (m === null || aire(n) > aire(m) ? n : m), null);
       if (surface) return surface;
       // Repli explicite, jamais muet : le conteneur inclut la barre d'outils et le
       // panneau latéral, donc son coin n'est probablement PAS l'origine de la

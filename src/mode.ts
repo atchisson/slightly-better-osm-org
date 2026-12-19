@@ -487,6 +487,7 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
       // 'aucun-batiment' n'est pas notifié : cliquer en dehors de tout bâtiment
       // cadastre est le cas le plus fréquent d'un clic hors cible, pas une erreur.
       // C'est aussi le cas d'un bâtiment trop récent pour l'export : on le cherche à la DGFiP.
+      console.log('[sb-osm] clic refusé par la composition :', r.reason);
       if (r.reason === 'aucun-batiment') await creerRecent(ds.insee, pt, exigerDansLaVue);
       else notify(refusalMessage(r.reason));
       return;
@@ -517,7 +518,10 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
       const minuteur = setTimeout(() => ctrl.abort(), ATTENTE_CLIC_RECENT_MS);
       b = await recents.chercher(insee, pt, ctrl.signal);
       clearTimeout(minuteur);
-      if (!b || ctrl.signal.aborted || !dansLaVue(pt)) return;
+      if (!b || ctrl.signal.aborted || !dansLaVue(pt)) {
+        console.log('[sb-osm] aucun bâtiment récent obtenu de la DGFiP :', b ? 'hors vue ou délai dépassé' : 'aucun résultat');
+        return;
+      }
       exiger = true;
     }
     // L'attribution porte l'année de l'objet à la DGFiP, pas le millésime de l'export.
@@ -545,6 +549,7 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
     // ce filtre, une piscine serait déclarée déjà cartographiée à cause de la maison
     // qui la borde, et une piscine déjà présente dans OSM passerait inaperçue.
     if (doublonDe(r, bridge.mapExtent())) {
+      console.log('[sb-osm] clic refusé : un objet OSM couvre déjà cette empreinte');
       notify(refusalMessage('batiment-existant'));
       return;
     }
@@ -580,6 +585,7 @@ export function createMode(bridge: IdBridge, deps: Partial<ModeDeps> = {}): Cada
         .filter(b => (b.kind ?? 'batiment') === r.nature),
       DEFAULT_SNAP_TOLERANCE_M);
 
+    console.log('[sb-osm] création de', r.nature, '·', snapped.ring.length, 'sommets');
     bridge.createBuilding(snapped.ring, tags, snapped.reused, insertions, trous);
     overlay?.hide();
 
